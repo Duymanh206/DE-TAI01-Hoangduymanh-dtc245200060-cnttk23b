@@ -46,6 +46,7 @@ app.MapPost("/orders", (OrderStore store, IHubContext<OrderHub> hubContext, Crea
     }
 
     if (request.Items.Any(item => item is null ||
+                                 string.IsNullOrWhiteSpace(item.ProductId) ||
                                  string.IsNullOrWhiteSpace(item.ProductName) ||
                                  item.Quantity <= 0 ||
                                  item.UnitPrice <= 0))
@@ -142,12 +143,22 @@ public class OrderHub : Hub
 {
     public async Task WatchOrder(string orderId)
     {
-        await Groups.AddToGroupAsync(Context.ConnectionId, $"order:{orderId}");
+        if (string.IsNullOrWhiteSpace(orderId))
+        {
+            return;
+        }
+
+        await Groups.AddToGroupAsync(Context.ConnectionId, $"order:{orderId.Trim()}");
     }
 
     public async Task UnwatchOrder(string orderId)
     {
-        await Groups.RemoveFromGroupAsync(Context.ConnectionId, $"order:{orderId}");
+        if (string.IsNullOrWhiteSpace(orderId))
+        {
+            return;
+        }
+
+        await Groups.RemoveFromGroupAsync(Context.ConnectionId, $"order:{orderId.Trim()}");
     }
 }
 

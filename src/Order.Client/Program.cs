@@ -3,7 +3,7 @@ using System.Net;
 using System.Net.Http.Json;
 using Microsoft.AspNetCore.SignalR.Client;
 
-var apiBaseUrl = args.Length > 0 ? args[0] : "http://localhost:5000";
+var apiBaseUrl = (args.Length > 0 ? args[0] : "http://localhost:5000").TrimEnd('/');
 
 using var httpClient = new HttpClient
 {
@@ -16,7 +16,7 @@ Console.WriteLine("=============================================================
 
 // 1. Thiet lap ket noi SignalR Hub voi che do tu dong ket noi lai
 var hubUrl = $"{apiBaseUrl}/hubs/orders";
-await using var hubConnection = new HubConnectionBuilder()
+await using var connection = new HubConnectionBuilder()
     .WithUrl(hubUrl)
     .WithAutomaticReconnect()
     .Build();
@@ -25,7 +25,7 @@ await using var hubConnection = new HubConnectionBuilder()
 var completionSources = new ConcurrentDictionary<Guid, TaskCompletionSource<OrderStatusChangedMessage>>();
 
 // Dang ky lang nghe su kien thoi gian thuc OrderStatusChanged tu OrderHub
-hubConnection.On<OrderStatusChangedMessage>("OrderStatusChanged", message =>
+connection.On<OrderStatusChangedMessage>("OrderStatusChanged", message =>
 {
     Console.WriteLine($"\n>>> [SIGNALR THONG BAO THOI GIAN THUC] <<<");
     Console.WriteLine($"  Ma don hang     : {message.OrderId}");
@@ -49,8 +49,8 @@ hubConnection.On<OrderStatusChangedMessage>("OrderStatusChanged", message =>
 
 // Mo ket noi SignalR
 Console.WriteLine($"[1] Dang ket noi toi SignalR Hub: {hubUrl} ...");
-await hubConnection.StartAsync();
-Console.WriteLine($"  => Ket noi thanh cong! ConnectionId: {hubConnection.ConnectionId}\n");
+await connection.StartAsync();
+Console.WriteLine($"  => Ket noi thanh cong! ConnectionId: {connection.ConnectionId}\n");
 
 // ==========================================================================
 // KICH BAN 1: Tao don hang binh thuong -> Quan sat luong Pending -> Processing -> Completed
@@ -81,15 +81,15 @@ if (response1.StatusCode == HttpStatusCode.Created)
 
     if (order1 is not null)
     {
-        var tcs1 = new TaskCompletionSource<OrderStatusChangedMessage>();
+        var tcs1 = new TaskCompletionSource<OrderStatusChangedMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         completionSources[order1.Id] = tcs1;
 
         // Goi WatchOrder tren Hub de dang ky vao group order:{orderId}
         Console.WriteLine($"Goi Hub.WatchOrder(\"{order1.Id}\") de nhan thong bao trang thai...");
-        await hubConnection.InvokeAsync("WatchOrder", order1.Id.ToString());
+        await connection.InvokeAsync("WatchOrder", order1.Id.ToString());
 
         Console.WriteLine("Dang cho SignalR day thong bao cap nhat trang thai...\n");
-        var finalMsg1 = await tcs1.Task;
+        var finalMsg1 = await tcs1.Task.WaitAsync(TimeSpan.FromSeconds(15));
         Console.WriteLine($"\n[Kich ban 1 Hoan tat] Don hang {order1.Id} da dat trang thai cuoi: {finalMsg1.NewStatus}");
 
         // Goi GET /orders/{id} qua REST de xac nhan du lieu luu tren server
@@ -106,7 +106,7 @@ if (response1.StatusCode == HttpStatusCode.Created)
         }
 
         // Huy theo doi don hang
-        await hubConnection.InvokeAsync("UnwatchOrder", order1.Id.ToString());
+        await connection.InvokeAsync("UnwatchOrder", order1.Id.ToString());
     }
 }
 else
@@ -146,15 +146,15 @@ if (response2.StatusCode == HttpStatusCode.Created)
 
     if (order2 is not null)
     {
-        var tcs2 = new TaskCompletionSource<OrderStatusChangedMessage>();
+        var tcs2 = new TaskCompletionSource<OrderStatusChangedMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
         completionSources[order2.Id] = tcs2;
 
         // Goi WatchOrder tren Hub de dang ky vao group order:{orderId}
         Console.WriteLine($"Goi Hub.WatchOrder(\"{order2.Id}\") de nhan thong bao trang thai...");
-        await hubConnection.InvokeAsync("WatchOrder", order2.Id.ToString());
+        await connection.InvokeAsync("WatchOrder", order2.Id.ToString());
 
         Console.WriteLine("Dang cho SignalR day thong bao cap nhat trang thai...\n");
-        var finalMsg2 = await tcs2.Task;
+        var finalMsg2 = await tcs2.Task.WaitAsync(TimeSpan.FromSeconds(15));
         Console.WriteLine($"\n[Kich ban 2 Hoan tat] Don hang {order2.Id} da dat trang thai cuoi: {finalMsg2.NewStatus}");
         Console.WriteLine($"  - Ly do that bai    : {finalMsg2.Reason}");
 
@@ -171,7 +171,7 @@ if (response2.StatusCode == HttpStatusCode.Created)
         }
 
         // Huy theo doi don hang
-        await hubConnection.InvokeAsync("UnwatchOrder", order2.Id.ToString());
+        await connection.InvokeAsync("UnwatchOrder", order2.Id.ToString());
     }
 }
 else
@@ -181,7 +181,7 @@ else
 }
 
 // Ngat ket noi SignalR truoc khi ket thuc chuong trinh
-await hubConnection.StopAsync();
+await connection.StopAsync();
 Console.WriteLine("\n=== DA HOAN TAT TOAN BO KICH BAN THOI GIAN THUC CHUONG 3 ===");
 
 // Ham ho tro doc va in thong tin loi ApiError tu phan hoi HTTP
