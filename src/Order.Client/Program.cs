@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.SignalR.Client;
 
 var apiBaseUrl = (args.Length > 0 ? args[0] : "http://localhost:5000").TrimEnd('/');
@@ -180,9 +181,84 @@ else
     await PrintApiErrorAsync(response2);
 }
 
-// Ngat ket noi SignalR truoc khi ket thuc chuong trinh
+// Ngat ket noi SignalR sau khi hoan tat luong thoi gian thuc
 await connection.StopAsync();
-Console.WriteLine("\n=== DA HOAN TAT TOAN BO KICH BAN THOI GIAN THUC CHUONG 3 ===");
+Console.WriteLine("\n=== DA HOAN TAT KICH BAN THOI GIAN THUC SIGNALR ===\n");
+
+// ==========================================================================
+// PHAN KIEM THU GRAPHQL (CHUONG 4 - YEU CAU SO 8 CUA DE TAI 01)
+// ==========================================================================
+Console.WriteLine("==========================================================================");
+Console.WriteLine("=== KIEM THU TRUY VAN LINH HOAT GRAPHQL (POST /graphql) - CHUONG 4     ===");
+Console.WriteLine("==========================================================================\n");
+
+// Truy van 1 (Rut gon cho danh sach mobile): Chi lay id, customerName, status
+var mobileQuery = "query { orders { id customerName status } }";
+await ExecuteGraphqlQueryAsync(
+    httpClient,
+    "TRUY VAN 1 (Rut gon cho danh sach Mobile - Chi lay id, customerName, status)",
+    mobileQuery);
+
+// Truy van 2 (Bang dieu khien quan ly): Lay id, customerName, totalAmount, itemCount, status, createdAt
+var dashboardQuery = "query { orders { id customerName totalAmount itemCount status createdAt } }";
+await ExecuteGraphqlQueryAsync(
+    httpClient,
+    "TRUY VAN 2 (Bang dieu khien quan ly - Lay id, customerName, totalAmount, itemCount, status, createdAt)",
+    dashboardQuery);
+
+// Truy van bo sung minh hoa loc theo doi so status: "Completed"
+var filteredQuery = "query { orders(status: \"Completed\") { id customerName status totalAmount updatedAt } }";
+await ExecuteGraphqlQueryAsync(
+    httpClient,
+    "TRUY VAN BO SUNG (Loc don hang theo doi so status: \"Completed\")",
+    filteredQuery);
+
+// Truy van 3 (Truy van loi): Yeu cau truong khong ton tai 'discountCode' -> 400 BadRequest kem Errors
+var invalidQuery = "query { orders { id customerName discountCode } }";
+await ExecuteGraphqlQueryAsync(
+    httpClient,
+    "TRUY VAN 3 (Truy van loi - Yeu cau truong khong ton tai 'discountCode')",
+    invalidQuery);
+
+Console.WriteLine("=== DA HOAN TAT TOAN BO KICH BAN KIEM THU REST, SIGNALR & GRAPHQL ===");
+
+// Ham ho tro gui truy van GraphQL toi POST /graphql va in ket qua chi tiet
+static async Task ExecuteGraphqlQueryAsync(HttpClient client, string title, string query)
+{
+    Console.WriteLine($"--- {title} ---");
+    Console.WriteLine($"  Cau query : {query}");
+
+    var response = await client.PostAsJsonAsync("/graphql", new GraphqlRequest(query));
+    Console.WriteLine($"  HTTP Code : {(int)response.StatusCode} {response.StatusCode}");
+
+    var graphqlResult = await response.Content.ReadFromJsonAsync<GraphqlResponse>();
+    var jsonOptions = new JsonSerializerOptions
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        WriteIndented = true
+    };
+
+    if (graphqlResult is not null)
+    {
+        if (graphqlResult.Errors is { Length: > 0 })
+        {
+            Console.WriteLine("  Danh sach loi (Errors):");
+            foreach (var err in graphqlResult.Errors)
+            {
+                Console.WriteLine($"    - {err}");
+            }
+        }
+
+        Console.WriteLine("  Phan hoi JSON:");
+        Console.WriteLine(JsonSerializer.Serialize(graphqlResult, jsonOptions));
+    }
+    else
+    {
+        Console.WriteLine("  Phan hoi raw: " + await response.Content.ReadAsStringAsync());
+    }
+
+    Console.WriteLine();
+}
 
 // Ham ho tro doc va in thong tin loi ApiError tu phan hoi HTTP
 static async Task PrintApiErrorAsync(HttpResponseMessage response)
@@ -214,4 +290,6 @@ public record CreateOrderItemRequest(string ProductId, string ProductName, int Q
 public record CreateOrderRequest(string CustomerName, List<CreateOrderItemRequest> Items);
 public record OrderDto(Guid Id, string CustomerName, List<OrderItemDto> Items, decimal TotalAmount, string Status, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
 public record OrderStatusChangedMessage(Guid OrderId, string CustomerName, string OldStatus, string NewStatus, DateTimeOffset UpdatedAt, string? Reason);
+public record GraphqlRequest(string Query);
+public record GraphqlResponse(JsonElement? Data, string[]? Errors);
 public record ApiError(string Code, string Message);
