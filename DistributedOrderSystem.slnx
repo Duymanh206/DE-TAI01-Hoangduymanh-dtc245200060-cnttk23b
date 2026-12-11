@@ -2,5 +2,6 @@
   <Folder Name="/src/">
     <Project Path="src/Order.Api/Order.Api.csproj" />
     <Project Path="src/Order.Client/Order.Client.csproj" />
+    <Project Path="src/OrderProcessing.GrpcService/OrderProcessing.GrpcService.csproj" />
   </Folder>
 </Solution>

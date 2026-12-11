@@ -1,0 +1,41 @@
+syntax = "proto3";
+
+option csharp_namespace = "DistributedOrderSystem.Grpc";
+
+package orders.processing;
+
+service OrderProcessor {
+  // Xu ly don hang theo kieu Unary RPC (tra ve ket qua cuoi cung)
+  rpc ValidateAndProcessOrder (ProcessOrderGrpcRequest) returns (ProcessOrderGrpcReply);
+
+  // Server Streaming RPC: phat luong tien do xu ly don hang theo tung buoc
+  rpc StreamOrderProgress (ProcessOrderGrpcRequest) returns (stream OrderProgressGrpcUpdate);
+}
+
+message OrderItemGrpcMessage {
+  string product_id = 1;
+  string product_name = 2;
+  int32 quantity = 3;
+  double unit_price = 4;
+}
+
+message ProcessOrderGrpcRequest {
+  string order_id = 1;
+  string customer_name = 2;
+  repeated OrderItemGrpcMessage items = 3;
+}
+
+message ProcessOrderGrpcReply {
+  string order_id = 1;
+  string final_status = 2;
+  string reason = 3;
+  string processed_by = 4;
+}
+
+message OrderProgressGrpcUpdate {
+  string order_id = 1;
+  string status = 2;
+  string reason = 3;
+  string processed_by = 4;
+  string updated_at_utc = 5;
+}

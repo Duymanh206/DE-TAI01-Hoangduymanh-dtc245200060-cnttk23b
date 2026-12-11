@@ -1,5 +1,8 @@
 using System.Collections.Concurrent;
 using System.Text;
+using DistributedOrderSystem.Grpc;
+using Grpc.Core;
+using Grpc.Net.Client;
 using Microsoft.AspNetCore.SignalR;
 
 var builder = WebApplication.CreateBuilder(args);
@@ -7,6 +10,11 @@ var builder = WebApplication.CreateBuilder(args);
 // Dang ky OrderStore va SimpleOrderGraphqlExecutor Singleton trong Dependency Injection
 builder.Services.AddSingleton<OrderStore>();
 builder.Services.AddSingleton<SimpleOrderGraphqlExecutor>();
+
+// Dang ky GrpcChannel va OrderProcessorClient vao DI (doc dia chi tu cau hinh GrpcServiceUrl, mac dinh http://localhost:5101)
+var grpcServiceUrl = builder.Configuration["GrpcServiceUrl"] ?? "http://localhost:5101";
+builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(grpcServiceUrl));
+builder.Services.AddSingleton(sp => new OrderProcessor.OrderProcessorClient(sp.GetRequiredService<GrpcChannel>()));
 
 // Dang ky SignalR service
 builder.Services.AddSignalR();
@@ -34,8 +42,14 @@ app.MapGet("/orders/{id:guid}", (OrderStore store, Guid id) =>
     return Results.Ok(order);
 });
 
-// POST /orders: tiep nhan don hang moi, khoi chay mo phong xu ly va day su kien SignalR
-app.MapPost("/orders", (OrderStore store, IHubContext<OrderHub> hubContext, CreateOrderRequest? request) =>
+// POST /orders: tiep nhan don hang moi, goi OrderProcessing.GrpcService qua gRPC va day su kien SignalR
+app.MapPost("/orders", (
+    OrderStore store,
+    IHubContext<OrderHub> hubContext,
+    OrderProcessor.OrderProcessorClient grpcClient,
+    IHostApplicationLifetime appLifetime,
+    ILogger<Program> logger,
+    CreateOrderRequest? request) =>
 {
     if (request is null || string.IsNullOrWhiteSpace(request.CustomerName))
     {
@@ -75,8 +89,14 @@ app.MapPost("/orders", (OrderStore store, IHubContext<OrderHub> hubContext, Crea
 
     store.AddOrder(order);
 
-    // Khoi chay tac vu nen mo phong xu ly don hang bat dong bo
-    _ = Task.Run(() => SimulateOrderProcessingAsync(order.Id, store, hubContext));
+    // Khoi chay tac vu nen giao tiep noi bo voi OrderProcessing.GrpcService qua gRPC
+    _ = Task.Run(() => ProcessOrderViaGrpcAsync(
+        order,
+        store,
+        hubContext,
+        grpcClient,
+        logger,
+        appLifetime.ApplicationStopping));
 
     return Results.Created($"/orders/{order.Id}", order);
 });
@@ -95,57 +115,110 @@ app.MapHub<OrderHub>("/hubs/orders");
 
 app.Run();
 
-// Ham mo phong quy trinh xu ly don hang theo yeu cau thoi gian thuc cua De tai 01
-static async Task SimulateOrderProcessingAsync(Guid orderId, OrderStore store, IHubContext<OrderHub> hubContext)
+// Goi OrderProcessing.GrpcService (Server Streaming voi deadline 10 giay & CancellationToken) va day tien do qua SignalR
+static async Task ProcessOrderViaGrpcAsync(
+    OrderDto order,
+    OrderStore store,
+    IHubContext<OrderHub> hubContext,
+    OrderProcessor.OrderProcessorClient grpcClient,
+    ILogger logger,
+    CancellationToken cancellationToken)
 {
+    var grpcRequest = new ProcessOrderGrpcRequest
+    {
+        OrderId = order.Id.ToString(),
+        CustomerName = order.CustomerName
+    };
+
+    foreach (var item in order.Items)
+    {
+        grpcRequest.Items.Add(new OrderItemGrpcMessage
+        {
+            ProductId = item.ProductId,
+            ProductName = item.ProductName,
+            Quantity = item.Quantity,
+            UnitPrice = (double)item.UnitPrice
+        });
+    }
+
     try
     {
-        // 1. Sau 1.5 giay: Chuyen trang thai tu "Pending" sang "Processing"
-        await Task.Delay(1500);
+        using var call = grpcClient.StreamOrderProgress(
+            grpcRequest,
+            deadline: DateTime.UtcNow.AddSeconds(10),
+            cancellationToken: cancellationToken);
 
-        var processingTime = DateTimeOffset.UtcNow;
-        if (store.TryUpdateStatus(orderId, "Processing", processingTime, out var processingOrder, out var oldStatus) && processingOrder is not null)
+        await foreach (var update in call.ResponseStream.ReadAllAsync(cancellationToken))
         {
-            var msgProcessing = new OrderStatusChangedMessage(
-                OrderId: orderId,
-                CustomerName: processingOrder.CustomerName,
-                OldStatus: oldStatus,
-                NewStatus: "Processing",
-                UpdatedAt: processingTime,
-                Reason: null
-            );
+            var updatedAt = DateTimeOffset.TryParse(update.UpdatedAtUtc, out var parsedTime)
+                ? parsedTime
+                : DateTimeOffset.UtcNow;
 
-            await hubContext.Clients.Group($"order:{orderId}").SendAsync("OrderStatusChanged", msgProcessing);
-        }
-
-        // 2. Sau 2 giay tiep theo: Kiem tra neu co san pham mang ProductId == "OUT_OF_STOCK"
-        await Task.Delay(2000);
-
-        var finalTime = DateTimeOffset.UtcNow;
-        if (store.TryGetOrder(orderId, out var currentOrder) && currentOrder is not null)
-        {
-            bool isOutOfStock = currentOrder.Items.Any(i => string.Equals(i.ProductId, "OUT_OF_STOCK", StringComparison.OrdinalIgnoreCase));
-            string targetStatus = isOutOfStock ? "Failed" : "Completed";
-            string? reason = isOutOfStock ? "San pham OUT_OF_STOCK da het hang trong kho." : null;
-
-            if (store.TryUpdateStatus(orderId, targetStatus, finalTime, out var finalOrder, out var prevStatus) && finalOrder is not null)
+            // Bo qua su kien trung trang thai khoi tao Pending de chi day cac buoc chuyen trang thai thuc te
+            if (store.TryGetOrder(order.Id, out var currentOrder) &&
+                currentOrder is not null &&
+                string.Equals(currentOrder.Status, update.Status, StringComparison.OrdinalIgnoreCase))
             {
-                var msgFinal = new OrderStatusChangedMessage(
-                    OrderId: orderId,
-                    CustomerName: finalOrder.CustomerName,
-                    OldStatus: prevStatus,
-                    NewStatus: targetStatus,
-                    UpdatedAt: finalTime,
+                continue;
+            }
+
+            if (store.TryUpdateStatus(order.Id, update.Status, updatedAt, out var updatedOrder, out var oldStatus) &&
+                updatedOrder is not null)
+            {
+                var reason = string.IsNullOrWhiteSpace(update.Reason) ? null : update.Reason;
+                var message = new OrderStatusChangedMessage(
+                    OrderId: order.Id,
+                    CustomerName: updatedOrder.CustomerName,
+                    OldStatus: oldStatus,
+                    NewStatus: update.Status,
+                    UpdatedAt: updatedAt,
                     Reason: reason
                 );
 
-                await hubContext.Clients.Group($"order:{orderId}").SendAsync("OrderStatusChanged", msgFinal);
+                logger.LogInformation(
+                    "gRPC StreamOrderProgress tu {ProcessedBy} | Don {OrderId}: {OldStatus} -> {NewStatus}",
+                    update.ProcessedBy,
+                    order.Id,
+                    oldStatus,
+                    update.Status);
+
+                await hubContext.Clients
+                    .Group($"order:{order.Id}")
+                    .SendAsync("OrderStatusChanged", message, cancellationToken);
             }
+        }
+    }
+    catch (RpcException rpcEx)
+    {
+        logger.LogWarning(
+            "Loi gRPC khi xu ly don hang {OrderId}: {StatusCode} - {Detail}",
+            order.Id,
+            rpcEx.StatusCode,
+            rpcEx.Status.Detail);
+
+        var failedAt = DateTimeOffset.UtcNow;
+        var failureReason = $"Loi gRPC ({rpcEx.StatusCode}): {rpcEx.Status.Detail}";
+
+        if (store.TryUpdateStatus(order.Id, "Failed", failedAt, out var failedOrder, out var oldStatus) &&
+            failedOrder is not null)
+        {
+            var failMessage = new OrderStatusChangedMessage(
+                OrderId: order.Id,
+                CustomerName: failedOrder.CustomerName,
+                OldStatus: oldStatus,
+                NewStatus: "Failed",
+                UpdatedAt: failedAt,
+                Reason: failureReason
+            );
+
+            await hubContext.Clients
+                .Group($"order:{order.Id}")
+                .SendAsync("OrderStatusChanged", failMessage, CancellationToken.None);
         }
     }
     catch (Exception ex)
     {
-        Console.Error.WriteLine($"[Loi SimulateOrderProcessingAsync]: {ex.Message}");
+        logger.LogError(ex, "Loi khong mong muon khi goi gRPC xu ly don hang {OrderId}", order.Id);
     }
 }
 
