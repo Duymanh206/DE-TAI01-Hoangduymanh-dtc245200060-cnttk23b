@@ -1,55 +1,106 @@
-using System.Collections.Concurrent;
 using System.Text;
-using DistributedOrderSystem.Grpc;
-using Grpc.Core;
-using Grpc.Net.Client;
 using Microsoft.AspNetCore.SignalR;
+using Microsoft.EntityFrameworkCore;
+using Order.Api;
+using Order.Contracts;
+using Order.Contracts.Data;
 
 var builder = WebApplication.CreateBuilder(args);
 
-// Dang ky OrderStore va SimpleOrderGraphqlExecutor Singleton trong Dependency Injection
-builder.Services.AddSingleton<OrderStore>();
-builder.Services.AddSingleton<SimpleOrderGraphqlExecutor>();
+// Cau hinh OrderDbContext (EF Core SQLite dung chung giua Order.Api va Order.Worker)
+var connectionString = OrderDatabasePath.ResolveConnectionString(
+    builder.Configuration.GetConnectionString("OrderDb"));
 
-// Dang ky GrpcChannel va OrderProcessorClient vao DI (doc dia chi tu cau hinh GrpcServiceUrl, mac dinh http://localhost:5101)
-var grpcServiceUrl = builder.Configuration["GrpcServiceUrl"] ?? "http://localhost:5101";
-builder.Services.AddSingleton(_ => GrpcChannel.ForAddress(grpcServiceUrl));
-builder.Services.AddSingleton(sp => new OrderProcessor.OrderProcessorClient(sp.GetRequiredService<GrpcChannel>()));
+builder.Services.AddDbContext<OrderDbContext>(options =>
+    options.UseSqlite(connectionString));
+
+// Dang ky RabbitMqPublisher va SimpleOrderGraphqlExecutor Singleton trong Dependency Injection
+builder.Services.AddSingleton<RabbitMqPublisher>();
+builder.Services.AddSingleton<SimpleOrderGraphqlExecutor>();
 
 // Dang ky SignalR service
 builder.Services.AddSignalR();
 
 var app = builder.Build();
 
+// Dam bao Database da duoc khoi tao va seed du lieu mau neu bang Orders dang trong
+using (var scope = app.Services.CreateScope())
+{
+    var db = scope.ServiceProvider.GetRequiredService<OrderDbContext>();
+    await db.Database.EnsureCreatedAsync();
+
+    if (!await db.Orders.AnyAsync())
+    {
+        var createdAt1 = DateTimeOffset.UtcNow.AddMinutes(-10);
+        var order1 = new OrderEntity
+        {
+            Id = Guid.Parse("11111111-1111-1111-1111-111111111111"),
+            CustomerName = "Nguyen Van A",
+            TotalAmount = 2100000m,
+            Status = "Pending",
+            CreatedAt = createdAt1,
+            UpdatedAt = createdAt1,
+            Items =
+            [
+                new OrderItemEntity { ProductId = "P001", ProductName = "Ban phim co", Quantity = 1, UnitPrice = 1200000m },
+                new OrderItemEntity { ProductId = "P002", ProductName = "Chuot khong day", Quantity = 2, UnitPrice = 450000m }
+            ]
+        };
+
+        var createdAt2 = DateTimeOffset.UtcNow.AddMinutes(-5);
+        var order2 = new OrderEntity
+        {
+            Id = Guid.Parse("22222222-2222-2222-2222-222222222222"),
+            CustomerName = "Tran Thi B",
+            TotalAmount = 890000m,
+            Status = "Pending",
+            CreatedAt = createdAt2,
+            UpdatedAt = createdAt2,
+            Items =
+            [
+                new OrderItemEntity { ProductId = "P003", ProductName = "Tai nghe Gaming", Quantity = 1, UnitPrice = 890000m }
+            ]
+        };
+
+        db.Orders.AddRange(order1, order2);
+        await db.SaveChangesAsync();
+    }
+
+    app.Logger.LogInformation("Order.Api su dung Database: {ConnectionString}", connectionString);
+}
+
 // Endpoint kiem tra trang thai service
 app.MapGet("/", () => Results.Ok(new { service = "Order.Api", status = "running" }));
 
-// GET /orders: ho tro query string tuy chon (status, customerName) de loc danh sach don hang
-app.MapGet("/orders", (OrderStore store, string? status, string? customerName) =>
+// GET /orders: truy van truc tiep tu Database, ho tro loc theo status va customerName
+app.MapGet("/orders", async (OrderDbContext db, string? status, string? customerName, CancellationToken ct) =>
 {
-    var orders = store.GetOrders(status, customerName);
+    var orders = await OrderQueries.QueryOrdersAsync(db, status, customerName, null, ct);
     return Results.Ok(orders);
 });
 
-// GET /orders/{id:guid}: tim don hang theo id voi rang buoc kieu Guid tren route
-app.MapGet("/orders/{id:guid}", (OrderStore store, Guid id) =>
+// GET /orders/{id:guid}: tim don hang theo id truc tiep tu Database
+app.MapGet("/orders/{id:guid}", async (OrderDbContext db, Guid id, CancellationToken ct) =>
 {
-    if (!store.TryGetOrder(id, out var order) || order is null)
+    var entity = await db.Orders
+        .AsNoTracking()
+        .Include(o => o.Items)
+        .FirstOrDefaultAsync(o => o.Id == id, ct);
+
+    if (entity is null)
     {
         return Results.NotFound(new ApiError("ORDER_NOT_FOUND", "Khong tim thay don hang."));
     }
 
-    return Results.Ok(order);
+    return Results.Ok(entity.ToDto());
 });
 
-// POST /orders: tiep nhan don hang moi, goi OrderProcessing.GrpcService qua gRPC va day su kien SignalR
-app.MapPost("/orders", (
-    OrderStore store,
-    IHubContext<OrderHub> hubContext,
-    OrderProcessor.OrderProcessorClient grpcClient,
-    IHostApplicationLifetime appLifetime,
-    ILogger<Program> logger,
-    CreateOrderRequest? request) =>
+// POST /orders: luu don hang 'Pending' vao Database, day OrderProcessingJobMessage vao RabbitMQ va tra ve ngay
+app.MapPost("/orders", async (
+    OrderDbContext db,
+    RabbitMqPublisher publisher,
+    CreateOrderRequest? request,
+    CancellationToken ct) =>
 {
     if (request is null || string.IsNullOrWhiteSpace(request.CustomerName))
     {
@@ -76,35 +127,51 @@ app.MapPost("/orders", (
 
     var totalAmount = orderItems.Sum(i => i.Quantity * i.UnitPrice);
     var now = DateTimeOffset.UtcNow;
+    var orderId = Guid.NewGuid();
+    var customerName = request.CustomerName.Trim();
 
-    var order = new OrderDto(
-        Id: Guid.NewGuid(),
-        CustomerName: request.CustomerName.Trim(),
+    var orderEntity = new OrderEntity
+    {
+        Id = orderId,
+        CustomerName = customerName,
+        TotalAmount = totalAmount,
+        Status = "Pending",
+        CreatedAt = now,
+        UpdatedAt = now,
+        Items = orderItems
+            .Select(i => new OrderItemEntity
+            {
+                OrderId = orderId,
+                ProductId = i.ProductId,
+                ProductName = i.ProductName,
+                Quantity = i.Quantity,
+                UnitPrice = i.UnitPrice
+            })
+            .ToList()
+    };
+
+    db.Orders.Add(orderEntity);
+    await db.SaveChangesAsync(ct);
+
+    var jobMessage = new OrderProcessingJobMessage(
+        OrderId: orderId,
+        CustomerName: customerName,
         Items: orderItems,
-        TotalAmount: totalAmount,
-        Status: "Pending",
-        CreatedAt: now,
-        UpdatedAt: now
-    );
+        CreatedAt: now);
 
-    store.AddOrder(order);
+    await publisher.PublishOrderJobAsync(jobMessage, ct);
 
-    // Khoi chay tac vu nen giao tiep noi bo voi OrderProcessing.GrpcService qua gRPC
-    _ = Task.Run(() => ProcessOrderViaGrpcAsync(
-        order,
-        store,
-        hubContext,
-        grpcClient,
-        logger,
-        appLifetime.ApplicationStopping));
-
-    return Results.Created($"/orders/{order.Id}", order);
+    return Results.Created($"/orders/{orderId}", orderEntity.ToDto());
 });
 
-// POST /graphql: diem cuoi GraphQL linh hoat cho phep Client chon truong va loc don hang
-app.MapPost("/graphql", (SimpleOrderGraphqlExecutor executor, GraphqlRequest? request) =>
+// POST /graphql: diem cuoi GraphQL truy van du lieu truc tiep tu Database
+app.MapPost("/graphql", async (
+    OrderDbContext db,
+    SimpleOrderGraphqlExecutor executor,
+    GraphqlRequest? request,
+    CancellationToken ct) =>
 {
-    var (isValid, response) = executor.Execute(request?.Query);
+    var (isValid, response) = await executor.ExecuteAsync(db, request?.Query, ct);
     return isValid
         ? Results.Ok(response)
         : Results.BadRequest(response);
@@ -115,110 +182,45 @@ app.MapHub<OrderHub>("/hubs/orders");
 
 app.Run();
 
-// Goi OrderProcessing.GrpcService (Server Streaming voi deadline 10 giay & CancellationToken) va day tien do qua SignalR
-static async Task ProcessOrderViaGrpcAsync(
-    OrderDto order,
-    OrderStore store,
-    IHubContext<OrderHub> hubContext,
-    OrderProcessor.OrderProcessorClient grpcClient,
-    ILogger logger,
-    CancellationToken cancellationToken)
+// Helper truy van don hang dung chung cho REST API va GraphQL tu OrderDbContext
+static class OrderQueries
 {
-    var grpcRequest = new ProcessOrderGrpcRequest
+    public static async Task<List<OrderDto>> QueryOrdersAsync(
+        OrderDbContext db,
+        string? status,
+        string? customerName,
+        Guid? idFilter,
+        CancellationToken ct)
     {
-        OrderId = order.Id.ToString(),
-        CustomerName = order.CustomerName
-    };
+        IQueryable<OrderEntity> query = db.Orders
+            .AsNoTracking()
+            .Include(o => o.Items);
 
-    foreach (var item in order.Items)
-    {
-        grpcRequest.Items.Add(new OrderItemGrpcMessage
+        if (idFilter.HasValue)
         {
-            ProductId = item.ProductId,
-            ProductName = item.ProductName,
-            Quantity = item.Quantity,
-            UnitPrice = (double)item.UnitPrice
-        });
-    }
-
-    try
-    {
-        using var call = grpcClient.StreamOrderProgress(
-            grpcRequest,
-            deadline: DateTime.UtcNow.AddSeconds(10),
-            cancellationToken: cancellationToken);
-
-        await foreach (var update in call.ResponseStream.ReadAllAsync(cancellationToken))
-        {
-            var updatedAt = DateTimeOffset.TryParse(update.UpdatedAtUtc, out var parsedTime)
-                ? parsedTime
-                : DateTimeOffset.UtcNow;
-
-            // Bo qua su kien trung trang thai khoi tao Pending de chi day cac buoc chuyen trang thai thuc te
-            if (store.TryGetOrder(order.Id, out var currentOrder) &&
-                currentOrder is not null &&
-                string.Equals(currentOrder.Status, update.Status, StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            if (store.TryUpdateStatus(order.Id, update.Status, updatedAt, out var updatedOrder, out var oldStatus) &&
-                updatedOrder is not null)
-            {
-                var reason = string.IsNullOrWhiteSpace(update.Reason) ? null : update.Reason;
-                var message = new OrderStatusChangedMessage(
-                    OrderId: order.Id,
-                    CustomerName: updatedOrder.CustomerName,
-                    OldStatus: oldStatus,
-                    NewStatus: update.Status,
-                    UpdatedAt: updatedAt,
-                    Reason: reason
-                );
-
-                logger.LogInformation(
-                    "gRPC StreamOrderProgress tu {ProcessedBy} | Don {OrderId}: {OldStatus} -> {NewStatus}",
-                    update.ProcessedBy,
-                    order.Id,
-                    oldStatus,
-                    update.Status);
-
-                await hubContext.Clients
-                    .Group($"order:{order.Id}")
-                    .SendAsync("OrderStatusChanged", message, cancellationToken);
-            }
+            query = query.Where(o => o.Id == idFilter.Value);
         }
-    }
-    catch (RpcException rpcEx)
-    {
-        logger.LogWarning(
-            "Loi gRPC khi xu ly don hang {OrderId}: {StatusCode} - {Detail}",
-            order.Id,
-            rpcEx.StatusCode,
-            rpcEx.Status.Detail);
 
-        var failedAt = DateTimeOffset.UtcNow;
-        var failureReason = $"Loi gRPC ({rpcEx.StatusCode}): {rpcEx.Status.Detail}";
+        var entities = await query.ToListAsync(ct);
 
-        if (store.TryUpdateStatus(order.Id, "Failed", failedAt, out var failedOrder, out var oldStatus) &&
-            failedOrder is not null)
+        IEnumerable<OrderEntity> filtered = entities;
+
+        if (!string.IsNullOrWhiteSpace(status))
         {
-            var failMessage = new OrderStatusChangedMessage(
-                OrderId: order.Id,
-                CustomerName: failedOrder.CustomerName,
-                OldStatus: oldStatus,
-                NewStatus: "Failed",
-                UpdatedAt: failedAt,
-                Reason: failureReason
-            );
-
-            await hubContext.Clients
-                .Group($"order:{order.Id}")
-                .SendAsync("OrderStatusChanged", failMessage, CancellationToken.None);
+            var statusTrimmed = status.Trim();
+            filtered = filtered.Where(o => o.Status.Equals(statusTrimmed, StringComparison.OrdinalIgnoreCase));
         }
-    }
-    catch (Exception ex)
-    {
-        logger.LogError(ex, "Loi khong mong muon khi goi gRPC xu ly don hang {OrderId}", order.Id);
+
+        if (!string.IsNullOrWhiteSpace(customerName))
+        {
+            var nameTrimmed = customerName.Trim();
+            filtered = filtered.Where(o => o.CustomerName.Contains(nameTrimmed, StringComparison.OrdinalIgnoreCase));
+        }
+
+        return filtered
+            .OrderByDescending(o => o.CreatedAt)
+            .Select(o => o.ToDto())
+            .ToList();
     }
 }
 
@@ -243,91 +245,6 @@ public class OrderHub : Hub
         }
 
         await Groups.RemoveFromGroupAsync(Context.ConnectionId, $"order:{orderId.Trim()}");
-    }
-}
-
-// Lop quan ly luu tru don hang trong bo nho an toan luong (Thread-safe)
-public class OrderStore
-{
-    private readonly ConcurrentDictionary<Guid, OrderDto> _orders = new();
-
-    public OrderStore()
-    {
-        var createdAt1 = DateTimeOffset.UtcNow.AddMinutes(-10);
-        var order1 = new OrderDto(
-            Id: Guid.Parse("11111111-1111-1111-1111-111111111111"),
-            CustomerName: "Nguyen Van A",
-            Items: new List<OrderItemDto>
-            {
-                new("P001", "Ban phim co", 1, 1200000m),
-                new("P002", "Chuot khong day", 2, 450000m)
-            },
-            TotalAmount: 2100000m,
-            Status: "Pending",
-            CreatedAt: createdAt1,
-            UpdatedAt: createdAt1
-        );
-
-        var createdAt2 = DateTimeOffset.UtcNow.AddMinutes(-5);
-        var order2 = new OrderDto(
-            Id: Guid.Parse("22222222-2222-2222-2222-222222222222"),
-            CustomerName: "Tran Thi B",
-            Items: new List<OrderItemDto>
-            {
-                new("P003", "Tai nghe Gaming", 1, 890000m)
-            },
-            TotalAmount: 890000m,
-            Status: "Pending",
-            CreatedAt: createdAt2,
-            UpdatedAt: createdAt2
-        );
-
-        _orders.TryAdd(order1.Id, order1);
-        _orders.TryAdd(order2.Id, order2);
-    }
-
-    public IEnumerable<OrderDto> GetOrders(string? status = null, string? customerName = null)
-    {
-        var query = _orders.Values.AsEnumerable();
-
-        if (!string.IsNullOrWhiteSpace(status))
-        {
-            query = query.Where(o => o.Status.Equals(status.Trim(), StringComparison.OrdinalIgnoreCase));
-        }
-
-        if (!string.IsNullOrWhiteSpace(customerName))
-        {
-            query = query.Where(o => o.CustomerName.Contains(customerName.Trim(), StringComparison.OrdinalIgnoreCase));
-        }
-
-        return query.OrderByDescending(o => o.CreatedAt);
-    }
-
-    public bool TryGetOrder(Guid id, out OrderDto? order)
-    {
-        return _orders.TryGetValue(id, out order);
-    }
-
-    public void AddOrder(OrderDto order)
-    {
-        _orders.TryAdd(order.Id, order);
-    }
-
-    public bool TryUpdateStatus(Guid id, string newStatus, DateTimeOffset updatedAt, out OrderDto? updatedOrder, out string oldStatus)
-    {
-        while (_orders.TryGetValue(id, out var current))
-        {
-            oldStatus = current.Status;
-            var updated = current with { Status = newStatus, UpdatedAt = updatedAt };
-            if (_orders.TryUpdate(id, updated, current))
-            {
-                updatedOrder = updated;
-                return true;
-            }
-        }
-        updatedOrder = null;
-        oldStatus = string.Empty;
-        return false;
     }
 }
 
@@ -360,14 +277,10 @@ public class SimpleOrderGraphqlExecutor
 
     private static readonly HashSet<string> SupportedArguments = new(["status", "customerName", "id"], StringComparer.Ordinal);
 
-    private readonly OrderStore _store;
-
-    public SimpleOrderGraphqlExecutor(OrderStore store)
-    {
-        _store = store;
-    }
-
-    public (bool IsValid, GraphqlResponse Response) Execute(string? rawQuery)
+    public async Task<(bool IsValid, GraphqlResponse Response)> ExecuteAsync(
+        OrderDbContext db,
+        string? rawQuery,
+        CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(rawQuery))
         {
@@ -600,15 +513,11 @@ public class SimpleOrderGraphqlExecutor
             return (false, new GraphqlResponse(null, errors.ToArray()));
         }
 
-        // Truy xuat va loc don hang tu OrderStore
+        // Truy xuat va loc don hang truc tiep tu Database (OrderDbContext)
         filterArgs.TryGetValue("status", out var statusFilter);
         filterArgs.TryGetValue("customerName", out var customerFilter);
 
-        var orders = _store.GetOrders(statusFilter, customerFilter);
-        if (idFilter.HasValue)
-        {
-            orders = orders.Where(o => o.Id == idFilter.Value);
-        }
+        var orders = await OrderQueries.QueryOrdersAsync(db, statusFilter, customerFilter, idFilter, ct);
 
         // Chi anh xa dung cac truong ma Client da chon vao Data
         var itemFieldsToProject = selectedItemSubFields ?? SupportedItemFieldList.ToList();
@@ -903,13 +812,3 @@ public class SimpleOrderGraphqlExecutor
         return false;
     }
 }
-
-// Khai bao cac record DTO va Message theo yeu cau De tai 01
-public record OrderItemDto(string ProductId, string ProductName, int Quantity, decimal UnitPrice);
-public record CreateOrderItemRequest(string ProductId, string ProductName, int Quantity, decimal UnitPrice);
-public record CreateOrderRequest(string CustomerName, List<CreateOrderItemRequest> Items);
-public record OrderDto(Guid Id, string CustomerName, List<OrderItemDto> Items, decimal TotalAmount, string Status, DateTimeOffset CreatedAt, DateTimeOffset UpdatedAt);
-public record OrderStatusChangedMessage(Guid OrderId, string CustomerName, string OldStatus, string NewStatus, DateTimeOffset UpdatedAt, string? Reason);
-public record GraphqlRequest(string Query);
-public record GraphqlResponse(object? Data, string[]? Errors);
-public record ApiError(string Code, string Message);
